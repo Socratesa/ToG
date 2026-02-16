@@ -1,7 +1,8 @@
+import os
 from SPARQLWrapper import SPARQLWrapper, JSON
 from utils import *
 
-SPARQLPATH = "http://192.168.80.12:8890/sparql"  # depend on your own internal address and port, shown in Freebase folder's readme.md
+SPARQLPATH = os.environ.get('SPARQLPATH', 'http://127.0.0.1:8890/sparql')
 
 # pre-defined sparqls
 sparql_head_relations = """\nPREFIX ns: <http://rdf.freebase.com/ns/>\nSELECT ?relation\nWHERE {\n  ns:%s ?relation ?x .\n}"""
@@ -20,11 +21,15 @@ def abandon_rels(relation):
 
 
 def execurte_sparql(sparql_query):
-    sparql = SPARQLWrapper(SPARQLPATH)
-    sparql.setQuery(sparql_query)
-    sparql.setReturnFormat(JSON)
-    results = sparql.query().convert()
-    return results["results"]["bindings"]
+    try:
+        sparql = SPARQLWrapper(SPARQLPATH)
+        sparql.setQuery(sparql_query)
+        sparql.setReturnFormat(JSON)
+        results = sparql.query().convert()
+        return results["results"]["bindings"]
+    except Exception as e:
+        print(f"[SPARQL Error] {e}")
+        return []
 
 
 def replace_relation_prefix(relations):
@@ -35,15 +40,19 @@ def replace_entities_prefix(entities):
 
 
 def id2entity_name_or_type(entity_id):
-    sparql_query = sparql_id % (entity_id, entity_id)
-    sparql = SPARQLWrapper(SPARQLPATH)
-    sparql.setQuery(sparql_query)
-    sparql.setReturnFormat(JSON)
-    results = sparql.query().convert()
-    if len(results["results"]["bindings"])==0:
+    try:
+        sparql_query = sparql_id % (entity_id, entity_id)
+        sparql = SPARQLWrapper(SPARQLPATH)
+        sparql.setQuery(sparql_query)
+        sparql.setReturnFormat(JSON)
+        results = sparql.query().convert()
+        if len(results["results"]["bindings"])==0:
+            return "UnName_Entity"
+        else:
+            return results["results"]["bindings"][0]['tailEntity']['value']
+    except Exception as e:
+        print(f"[SPARQL Error] id2entity_name_or_type('{entity_id}'): {e}")
         return "UnName_Entity"
-    else:
-        return results["results"]["bindings"][0]['tailEntity']['value']
     
 from freebase_func import *
 from prompt_list import *
@@ -107,6 +116,7 @@ def construct_entity_score_prompt(question, relation, entity_candidates):
 
 
 def relation_search_prune(entity_id, entity_name, pre_relations, pre_head, question, args):
+  try:
     sparql_relations_extract_head = sparql_head_relations % (entity_id)
     head_relations = execurte_sparql(sparql_relations_extract_head)
     head_relations = replace_relation_prefix(head_relations)
@@ -147,23 +157,30 @@ def relation_search_prune(entity_id, entity_name, pre_relations, pre_head, quest
         return retrieve_relations_with_scores
     else:
         return [] # format error or too small max_length
+  except Exception as e:
+    print(f"[Error] relation_search_prune('{entity_id}'): {e}")
+    return []
     
     
 def entity_search(entity, relation, head=True):
-    if head:
-        tail_entities_extract = sparql_tail_entities_extract% (entity, relation)
-        entities = execurte_sparql(tail_entities_extract)
-    else:
-        head_entities_extract = sparql_head_entities_extract% (entity, relation)
-        entities = execurte_sparql(head_entities_extract)
+    try:
+        if head:
+            tail_entities_extract = sparql_tail_entities_extract% (entity, relation)
+            entities = execurte_sparql(tail_entities_extract)
+        else:
+            head_entities_extract = sparql_head_entities_extract% (entity, relation)
+            entities = execurte_sparql(head_entities_extract)
 
-
-    entity_ids = replace_entities_prefix(entities)
-    new_entity = [entity for entity in entity_ids if entity.startswith("m.")]
-    return new_entity
+        entity_ids = replace_entities_prefix(entities)
+        new_entity = [entity for entity in entity_ids if entity.startswith("m.")]
+        return new_entity
+    except Exception as e:
+        print(f"[Error] entity_search('{entity}', '{relation}'): {e}")
+        return []
 
 
 def entity_score(question, entity_candidates_id, score, relation, args):
+  try:
     entity_candidates = [id2entity_name_or_type(entity_id) for entity_id in entity_candidates_id]
     if all_unknown_entity(entity_candidates):
         return [1/len(entity_candidates) * score] * len(entity_candidates), entity_candidates, entity_candidates_id
@@ -192,6 +209,10 @@ def entity_score(question, entity_candidates_id, score, relation, args):
     if if_all_zero(topn_scores):
         topn_scores = [float(1/len(topn_scores))] * len(topn_scores)
     return [float(x) * score for x in topn_scores], topn_entities, entity_candidates_id
+  except Exception as e:
+    print(f"[Error] entity_score: {e}")
+    n = max(len(entity_candidates_id), 1)
+    return [score / n] * len(entity_candidates_id), ["UnName_Entity"] * len(entity_candidates_id), entity_candidates_id
 
     
 def update_history(entity_candidates, entity, scores, entity_candidates_id, total_candidates, total_scores, total_relations, total_entities_id, total_topic_entities, total_head):
@@ -210,10 +231,10 @@ def update_history(entity_candidates, entity, scores, entity_candidates_id, tota
     return total_candidates, total_scores, total_relations, total_entities_id, total_topic_entities, total_head
 
 
-def half_stop(question, cluster_chain_of_entities, depth, args):
+def half_stop(question, cluster_chain_of_entities, depth, args, idx=None, ground_truth=None):
     print("No new knowledge added during search depth %d, stop searching." % depth)
     answer = generate_answer(question, cluster_chain_of_entities, args)
-    save_2_jsonl(question, answer, cluster_chain_of_entities, file_name=args.dataset)
+    save_2_jsonl(question, answer, cluster_chain_of_entities, file_name=args.dataset, idx=idx, ground_truth=ground_truth)
 
 
 def generate_answer(question, cluster_chain_of_entities, args): 
@@ -225,6 +246,7 @@ def generate_answer(question, cluster_chain_of_entities, args):
 
 
 def entity_prune(total_entities_id, total_relations, total_candidates, total_topic_entities, total_head, total_scores, args):
+  try:
     zipped = list(zip(total_entities_id, total_relations, total_candidates, total_topic_entities, total_head, total_scores))
     sorted_zipped = sorted(zipped, key=lambda x: x[5], reverse=True)
     sorted_entities_id, sorted_relations, sorted_candidates, sorted_topic_entities, sorted_head, sorted_scores = [x[0] for x in sorted_zipped], [x[1] for x in sorted_zipped], [x[2] for x in sorted_zipped], [x[3] for x in sorted_zipped], [x[4] for x in sorted_zipped], [x[5] for x in sorted_zipped]
@@ -239,20 +261,27 @@ def entity_prune(total_entities_id, total_relations, total_candidates, total_top
     tops = [id2entity_name_or_type(entity_id) for entity_id in tops]
     cluster_chain_of_entities = [[(tops[i], relations[i], candidates[i]) for i in range(len(candidates))]]
     return True, cluster_chain_of_entities, entities_id, relations, heads
+  except Exception as e:
+    print(f"[Error] entity_prune: {e}")
+    return False, [], [], [], []
 
 
 def reasoning(question, cluster_chain_of_entities, args):
-    prompt = prompt_evaluate + question
-    chain_prompt = '\n'.join([', '.join([str(x) for x in chain]) for sublist in cluster_chain_of_entities for chain in sublist])
-    prompt += "\nKnowledge Triplets: " + chain_prompt + 'A: '
+    try:
+        prompt = prompt_evaluate + question
+        chain_prompt = '\n'.join([', '.join([str(x) for x in chain]) for sublist in cluster_chain_of_entities for chain in sublist])
+        prompt += "\nKnowledge Triplets: " + chain_prompt + 'A: '
 
-    response = run_llm(prompt, args.temperature_reasoning, args.max_length, args.opeani_api_keys, args.LLM_type)
-    
-    result = extract_answer(response)
-    if if_true(result):
-        return True, response
-    else:
-        return False, response
+        response = run_llm(prompt, args.temperature_reasoning, args.max_length, args.opeani_api_keys, args.LLM_type)
+        
+        result = extract_answer(response)
+        if if_true(result):
+            return True, response
+        else:
+            return False, response
+    except Exception as e:
+        print(f"[Error] reasoning: {e}")
+        return False, ""
     
 
 

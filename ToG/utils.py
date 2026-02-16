@@ -1,8 +1,13 @@
+from dotenv import load_dotenv
+load_dotenv()
+
 from prompt_list import *
 import json
 import time
+import os
 import openai
 import re
+import httpx
 from prompt_list import *
 from rank_bm25 import BM25Okapi
 from sentence_transformers import util
@@ -103,31 +108,37 @@ def clean_relations_bm25_sent(topn_relations, topn_scores, entity_id, head_relat
     return True, relations
 
 
-def run_llm(prompt, temperature, max_tokens, opeani_api_keys, engine="gpt-3.5-turbo"):
+def run_llm(prompt, temperature, max_tokens, opeani_api_keys=None, engine=None):
+    engine = engine or os.environ.get('LLM_type', 'gpt-4.1-mini')
+    api_key = opeani_api_keys or os.environ.get('opeani_api_keys', '')
+    base_url = os.environ.get('base_url', None)
+
     if "llama" in engine.lower():
-        openai.api_key = "EMPTY"
-        openai.api_base = "http://localhost:8000/v1"  # your local llama server port
-        engine = openai.Model.list()["data"][0]["id"]
-    else:
-        openai.api_key = opeani_api_keys
+        base_url = "http://localhost:8000/v1"
+        api_key = "EMPTY"
+
+    client = openai.OpenAI(
+        api_key=api_key,
+        base_url=base_url,
+        http_client=httpx.Client(proxies=os.environ['custom_proxy']) if 'custom_proxy' in os.environ else None,
+    )
 
     messages = [{"role":"system","content":"You are an AI assistant that helps people find information."}]
-    message_prompt = {"role":"user","content":prompt}
-    messages.append(message_prompt)
+    messages.append({"role":"user","content":prompt})
     f = 0
     while(f == 0):
         try:
-            response = openai.ChatCompletion.create(
+            response = client.chat.completions.create(
                     model=engine,
-                    messages = messages,
+                    messages=messages,
                     temperature=temperature,
                     max_tokens=max_tokens,
                     frequency_penalty=0,
                     presence_penalty=0)
-            result = response["choices"][0]['message']['content']
+            result = response.choices[0].message.content
             f = 1
-        except:
-            print("openai error, retry")
+        except Exception as e:
+            print("openai error, retry:", e)
             time.sleep(2)
     return result
 
@@ -153,10 +164,10 @@ def clean_scores(string, entity_candidates):
         return [1/len(entity_candidates)] * len(entity_candidates)
     
 
-def save_2_jsonl(question, answer, cluster_chain_of_entities, file_name):
-    dict = {"question":question, "results": answer, "reasoning_chains": cluster_chain_of_entities}
+def save_2_jsonl(question, answer, cluster_chain_of_entities, file_name, idx=None, ground_truth=None):
+    dict = {"idx": idx, "question":question, "ground_truth": ground_truth, "results": answer, "reasoning_chains": cluster_chain_of_entities}
     with open("ToG_{}.jsonl".format(file_name), "a") as outfile:
-        json_str = json.dumps(dict)
+        json_str = json.dumps(dict, ensure_ascii=False)
         outfile.write(json_str + "\n")
 
     
@@ -227,6 +238,16 @@ def prepare_dataset(dataset_name):
             datas = json.load(f)
         question_string = 'sentence'
     else:
-        print("dataset not found, you should pick from {cwq, webqsp, grailqa, simpleqa, qald, webquestions, trex, zeroshotre, creak}.")
-        exit(-1)
+        # 尝试从 loader 加载通用数据集 (tweetqa, pubmedqa, sciq 等)
+        from loader import get_dataset, get_formatted_item, DATASET_REGISTRY
+        if dataset_name in DATASET_REGISTRY:
+            dataset = get_dataset(dataset_name, cache_root='../dataset')
+            datas = []
+            for i in range(len(dataset)):
+                prompt, label = get_formatted_item(dataset_name, dataset[i])
+                datas.append({'question': prompt, 'topic_entity': {}, 'ground_truth': label})
+            question_string = 'question'
+        else:
+            print("dataset not found, you should pick from {cwq, webqsp, grailqa, simpleqa, qald, webquestions, trex, zeroshotre, creak, %s}." % ', '.join(DATASET_REGISTRY.keys()))
+            exit(-1)
     return datas, question_string
